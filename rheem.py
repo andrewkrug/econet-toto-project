@@ -479,7 +479,22 @@ async def login_with_retry(email: str, password: str, attempts: int = 3):
     hit auth every 15 min), so 5s/10s retries land inside the limit
     window and fail again -- telemetry.err.log shows GenericHTTPError: 429
     surfacing as a crashed run after the fast retries. Wait out a typical
-    60s window instead."""
+    60s window instead.
+
+    DNS-resolution failures (ClientConnectorDNSError wrapping
+    socket.gaierror: [Errno 8] from _resolve_host, surfacing as
+    `Cannot connect to host rheem.clearblade.com:443 ... [nodename nor
+    servname provided, or not known]`) are equally transient -- they are
+    how a local resolver outage or captive-portal / VPN rekey shows up,
+    and in the 48h log they crashed every `log` run through the bare
+    `except Exception` 5s path AND, when the outage outlasted all three
+    attempts, fell through to re-raise with no cooldown, so the next
+    15-min scheduler run hit the still-down resolver again within
+    seconds. Only the final attempt re-raises; earlier DNS failures
+    wait out a typical resolver/VPN outage window.
+    """
+    from aiohttp.client_exceptions import ClientConnectorDNSError
+
     for i in range(attempts):
         try:
             return await EcoNetApiInterface.login(email, password)
@@ -490,6 +505,10 @@ async def login_with_retry(email: str, password: str, attempts: int = 3):
             # 429: wait out the rate-limit window; other 5xx (the log
             # shows GenericHTTPError: 500 from _authenticate): short backoff.
             await asyncio.sleep(60.0 if status == 429 else 5.0 * (i + 1))
+        except ClientConnectorDNSError:
+            if i == attempts - 1:
+                raise
+            await asyncio.sleep(30.0 * (i + 1))
         except Exception:
             if i == attempts - 1:
                 raise
